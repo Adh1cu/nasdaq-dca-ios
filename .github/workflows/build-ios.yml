@@ -1,0 +1,39 @@
+name: Build iOS IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build IPA
+        run: bash build.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NasdaqDCA-unsigned-ipa
+          path: NasdaqDCA-unsigned.ipa
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ipa-${{ github.run_number }}" NasdaqDCA-unsigned.ipa \
+            --repo "${{ github.repository }}" \
+            --title "纳指管家 IPA #${{ github.run_number }}" \
+            --notes "未签名 IPA，自签侧载（SideStore/LiveContainer 等重签）。"
