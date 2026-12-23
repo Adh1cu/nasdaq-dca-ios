@@ -32,6 +32,7 @@ fi
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun -sdk iphoneos swiftc \
+  -parse-as-library \
   -target arm64-apple-ios16.0 \
   -sdk "$SDK" \
   -O \
