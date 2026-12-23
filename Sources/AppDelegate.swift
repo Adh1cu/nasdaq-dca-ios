@@ -1,0 +1,231 @@
+import UIKit
+import WebKit
+import Network
+
+// 纳指管家 iOS 壳：WKWebView + App 内本地 HTTP 服务。
+// 固定端口 127.0.0.1:18765 保证 origin 不变，localStorage 持久化；
+// /limits.json 优先拉线上最新版，失败回退 bundle 内置版。
+
+let kPort: UInt16 = 18765
+let kRemoteLimits = "https://adh1cu.github.io/nasdaq/limits.json"
+
+final class LocalServer {
+    private var listener: NWListener?
+
+    func start() {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host("127.0.0.1"),
+            port: NWEndpoint.Port(rawValue: kPort)!)
+        guard let listener = try? NWListener(using: params) else { return }
+        self.listener = listener
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.start(queue: .global(qos: .userInitiated))
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: .global(qos: .userInitiated))
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self = self, let data = data,
+                  let text = String(data: data, encoding: .utf8) else {
+                conn.cancel()
+                return
+            }
+            let firstLine = text.components(separatedBy: "\r\n").first ?? ""
+            let parts = firstLine.split(separator: " ")
+            var path = parts.count > 1 ? String(parts[1]) : "/"
+            if let q = path.firstIndex(of: "?") { path = String(path[..<q]) }
+            self.respond(conn, path: path)
+        }
+    }
+
+    private func bundled(_ name: String) -> Data? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "web") else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    private func respond(_ conn: NWConnection, path: String) {
+        switch path {
+        case "/", "/index.html":
+            if let body = bundled("index.html") {
+                send(conn, status: "200 OK", type: "text/html; charset=utf-8", body: body)
+            } else {
+                send(conn, status: "404 Not Found", type: "text/plain", body: Data())
+            }
+        case "/limits.json":
+            fetchRemoteLimits { [weak self] remote in
+                guard let self = self else { conn.cancel(); return }
+                if let remote = remote {
+                    self.send(conn, status: "200 OK", type: "application/json; charset=utf-8", body: remote)
+                } else if let body = self.bundled("limits.json") {
+                    self.send(conn, status: "200 OK", type: "application/json; charset=utf-8", body: body)
+                } else {
+                    self.send(conn, status: "404 Not Found", type: "text/plain", body: Data())
+                }
+            }
+        default:
+            send(conn, status: "404 Not Found", type: "text/plain", body: Data())
+        }
+    }
+
+    private func fetchRemoteLimits(_ done: @escaping (Data?) -> Void) {
+        guard let url = URL(string: kRemoteLimits) else { done(nil); return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            if ok, let data = data,
+               let s = String(data: data, encoding: .utf8), s.contains("\"funds\"") {
+                done(data)
+            } else {
+                done(nil)
+            }
+        }.resume()
+    }
+
+    private func send(_ conn: NWConnection, status: String, type: String, body: Data) {
+        var head = "HTTP/1.1 \(status)\r\n"
+        head += "Content-Type: \(type)\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+}
+
+final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    private var webView: WKWebView!
+    private var retries = 0
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.dataDetectorTypes = []
+
+        webView = WKWebView(frame: view.bounds, configuration: config)
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        view.addSubview(webView)
+
+        loadHome()
+    }
+
+    private func loadHome() {
+        if let url = URL(string: "http://127.0.0.1:\(kPort)/") {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    // 外链（新闻原文等）跳 Safari；站内导航放行；下载走 WKDownload
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+        if navigationAction.navigationType == .linkActivated,
+           let url = navigationAction.request.url,
+           let host = url.host, host != "127.0.0.1" {
+            UIApplication.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+    }
+
+    // target=_blank
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            UIApplication.shared.open(url)
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        retries = 0
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        // 本地服务刚启动可能还没监听好，重试几次
+        if retries < 10 {
+            retries += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.loadHome()
+            }
+        }
+    }
+
+    // 备份导出等下载：存 Documents 后弹分享面板
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload,
+                  decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var dest = docs.appendingPathComponent(suggestedFilename)
+        var i = 1
+        while FileManager.default.fileExists(atPath: dest.path) {
+            let base = (suggestedFilename as NSString).deletingPathExtension
+            let ext = (suggestedFilename as NSString).pathExtension
+            dest = docs.appendingPathComponent(ext.isEmpty ? "\(base)-\(i)" : "\(base)-\(i).\(ext)")
+            i += 1
+        }
+        completionHandler(dest)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let url = download.progress.fileURL else { return }
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = view
+        present(sheet, animated: true)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {}
+}
+
+@main
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+    private let server = LocalServer()
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        server.start()
+        window = UIWindow(frame: UIScreen.main.bounds)
+        window?.rootViewController = ViewController()
+        window?.makeKeyAndVisible()
+        return true
+    }
+}
