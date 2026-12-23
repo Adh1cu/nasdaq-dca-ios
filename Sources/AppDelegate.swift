@@ -10,18 +10,35 @@ let kPort: UInt16 = 18765
 let kRemoteLimits = "https://adh1cu.github.io/nasdaq/limits.json"
 
 final class LocalServer {
+    static let shared = LocalServer()
     private var listener: NWListener?
+    private var started = false
 
     func start() {
+        guard !started else { return }
+        started = true
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host("127.0.0.1"),
             port: NWEndpoint.Port(rawValue: kPort)!)
-        guard let listener = try? NWListener(using: params) else { return }
+        guard let listener = try? NWListener(using: params) else {
+            started = false
+            return
+        }
         self.listener = listener
         listener.newConnectionHandler = { [weak self] conn in
             self?.handle(conn)
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                self?.listener?.cancel()
+                self?.listener = nil
+                self?.started = false
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                    self?.start()
+                }
+            }
         }
         listener.start(queue: .global(qos: .userInitiated))
     }
@@ -105,6 +122,7 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
     private var webView: WKWebView!
     private var retries = 0
     private var downloadDest: URL?
+    private let statusLabel = UILabel()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -121,15 +139,42 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.backgroundColor = .systemBackground
+        webView.scrollView.backgroundColor = .systemBackground
         view.addSubview(webView)
+
+        // 加载状态/错误提示：失败时不再只剩黑屏，点一下重试
+        statusLabel.text = "正在打开纳指管家…"
+        statusLabel.textAlignment = .center
+        statusLabel.numberOfLines = 0
+        statusLabel.font = .systemFont(ofSize: 16)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.isUserInteractionEnabled = true
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(statusLabel)
+        NSLayoutConstraint.activate([
+            statusLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 32),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -32),
+        ])
+        statusLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(retryLoad)))
 
         loadHome()
     }
 
     private func loadHome() {
+        LocalServer.shared.start()
         if let url = URL(string: "http://127.0.0.1:\(kPort)/") {
             webView.load(URLRequest(url: url))
         }
+    }
+
+    @objc private func retryLoad() {
+        retries = 0
+        statusLabel.isHidden = false
+        statusLabel.text = "正在打开纳指管家…"
+        loadHome()
     }
 
     // 外链（新闻原文等）跳 Safari；站内导航放行；下载走 WKDownload
@@ -169,16 +214,25 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         retries = 0
+        statusLabel.isHidden = true
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         // 本地服务刚启动可能还没监听好，重试几次
-        if retries < 10 {
+        if retries < 20 {
             retries += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.loadHome()
             }
+        } else {
+            statusLabel.isHidden = false
+            statusLabel.text = "打开失败：\(error.localizedDescription)\n点这里重试"
         }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        statusLabel.isHidden = false
+        statusLabel.text = "打开失败：\(error.localizedDescription)\n点这里重试"
     }
 
     // 备份导出等下载：存 Documents 后弹分享面板
@@ -219,15 +273,28 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
-    private let server = LocalServer()
-
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        server.start()
-        window = UIWindow(frame: UIScreen.main.bounds)
-        window?.rootViewController = ViewController()
-        window?.makeKeyAndVisible()
+        LocalServer.shared.start()
         return true
+    }
+}
+
+// 标准 UIScene 生命周期：新系统上只靠 AppDelegate 手工建 window
+// 可能根本不显示（停在黑色启动屏），必须由 SceneDelegate 建 window。
+// @objc 名与 Info.plist 里的 UISceneDelegateClassName 对应。
+@objc(SceneDelegate)
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene,
+               willConnectTo session: UISceneSession,
+               options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        LocalServer.shared.start()
+        let window = UIWindow(windowScene: windowScene)
+        window.rootViewController = ViewController()
+        window.makeKeyAndVisible()
+        self.window = window
     }
 }
