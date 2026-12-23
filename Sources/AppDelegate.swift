@@ -104,6 +104,7 @@ final class LocalServer {
 final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private var webView: WKWebView!
     private var retries = 0
+    private var downloadDest: URL?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -202,11 +203,12 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
             dest = docs.appendingPathComponent(ext.isEmpty ? "\(base)-\(i)" : "\(base)-\(i).\(ext)")
             i += 1
         }
+        downloadDest = dest
         completionHandler(dest)
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        guard let url = download.progress.fileURL else { return }
+        guard let url = downloadDest else { return }
         let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         sheet.popoverPresentationController?.sourceView = view
         present(sheet, animated: true)
