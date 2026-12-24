@@ -10,12 +10,10 @@ if [ ! -f Assets.xcassets/AppIcon.appiconset/icon-1024.png ]; then
   base64 -D -i icon-1024.png.b64 -o Assets.xcassets/AppIcon.appiconset/icon-1024.png
 fi
 
-# 网页资源：优先同步线上最新版，拉不到用仓库内置版
-if curl -fsSL --max-time 30 "https://adh1cu.github.io/nasdaq/" -o /tmp/live-index.html \
-   && grep -q "纳指" /tmp/live-index.html; then
-  cp /tmp/live-index.html web/index.html
-  echo "web/index.html synced from live site"
-fi
+# 网页资源：index.html 只用仓库内置版，绝不同步线上。
+# 线上 /nasdaq/ 是 Hexo 主题包裹页（article-container 里嵌完整文档，
+# /js、/css 绝对路径在本地服务全 404），v3 真机空白就是它覆盖进包。
+# 更新页面 = 更新仓库 web/index.html 再推。limits.json 是裸 JSON，可同步。
 if curl -fsSL --max-time 30 "https://adh1cu.github.io/nasdaq/limits.json" -o /tmp/live-limits.json \
    && grep -q '"funds"' /tmp/live-limits.json; then
   cp /tmp/live-limits.json web/limits.json
@@ -47,6 +45,11 @@ test -d "$APP"
 for f in NasdaqDCA Info.plist Assets.car web/index.html web/limits.json; do
   test -e "$APP/$f" || { echo "bundle 缺 $f"; exit 1; }
 done
+# 包内页面必须是纳指页本身，不是 Hexo 包裹页（v3 空白根因）
+grep -q "<title>纳指定投管家" "$APP/web/index.html" || { echo "bundle index.html 不是纳指页"; exit 1; }
+if grep -q "article-container" "$APP/web/index.html"; then
+  echo "bundle index.html 是 Hexo 包裹页，拒绝打包"; exit 1
+fi
 /usr/libexec/PlistBuddy -c "Print :UIApplicationSceneManifest" "$APP/Info.plist" >/dev/null
 /usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$APP/Info.plist"
 file "$APP/NasdaqDCA"
