@@ -121,6 +121,8 @@ final class LocalServer {
 final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private var webView: WKWebView!
     private var retries = 0
+    private var pageReady = false
+    private var watchdog: DispatchWorkItem?
     private var downloadDest: URL?
     private let statusLabel = UILabel()
 
@@ -165,6 +167,19 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
 
     private func loadHome() {
         LocalServer.shared.start()
+        pageReady = false
+        view.bringSubviewToFront(statusLabel)
+        // 看门狗：10 秒页面还没真正渲染出内容，就把错误文字露出来，
+        // 不再静默白屏/黑屏（v1 黑屏、v2 白屏都死在这）。
+        watchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.pageReady else { return }
+            self.statusLabel.isHidden = false
+            self.statusLabel.text = "页面没加载出来（本地服务或网页资源异常）\n点这里重试"
+            self.view.bringSubviewToFront(self.statusLabel)
+        }
+        watchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: item)
         if let url = URL(string: "http://127.0.0.1:\(kPort)/") {
             webView.load(URLRequest(url: url))
         }
@@ -214,7 +229,23 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         retries = 0
-        statusLabel.isHidden = true
+        // didFinish 只说明请求完成，页面可能仍是空白（资源 404/JS 挂了）。
+        // 探一下正文有没有内容，没有就露错误文字，不静默白屏。
+        webView.evaluateJavaScript(
+            "document.body ? document.body.innerText.trim().length : 0"
+        ) { [weak self] result, _ in
+            guard let self = self else { return }
+            let len = (result as? NSNumber)?.intValue ?? 0
+            if len > 0 {
+                self.pageReady = true
+                self.watchdog?.cancel()
+                self.statusLabel.isHidden = true
+            } else {
+                self.statusLabel.isHidden = false
+                self.statusLabel.text = "页面是空白的（网页资源没加载对）\n点这里重试"
+                self.view.bringSubviewToFront(self.statusLabel)
+            }
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
