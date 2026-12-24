@@ -20,7 +20,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Build IPA
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Preflight
+        run: python3 scripts/preflight.py
+
+      - name: Build IPA (XcodeGen + xcodebuild)
         run: bash build.sh
 
       - name: Upload artifact
