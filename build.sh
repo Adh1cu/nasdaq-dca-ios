@@ -1,12 +1,9 @@
 #!/bin/bash
-# 无 Xcode 工程文件构建：swiftc 直编 + 手工组装 .app + zip 成未签名 IPA。
-# 在 macOS（GitHub Actions macos runner）上运行。
+# XcodeGen 生成正规 Xcode 工程，xcodebuild 编译组装未签名 IPA。
+# 不再 swiftc 直编+手工组装 .app（v1 黑屏/图标占位、v2 白屏的教训）。
+# 在 macOS（GitHub Actions macos runner）上运行，需 xcodegen。
 set -euo pipefail
 cd "$(dirname "$0")"
-
-APP="build/Payload/NasdaqDCA.app"
-rm -rf build NasdaqDCA-unsigned.ipa
-mkdir -p "$APP/web"
 
 # 图标：仓库里存 base64 文本（方便文本方式推送），构建时还原
 if [ ! -f Assets.xcassets/AppIcon.appiconset/icon-1024.png ]; then
@@ -24,32 +21,45 @@ if curl -fsSL --max-time 30 "https://adh1cu.github.io/nasdaq/limits.json" -o /tm
   cp /tmp/live-limits.json web/limits.json
   echo "web/limits.json synced from live site"
 fi
-cp web/index.html web/limits.json "$APP/web/"
-cp Info.plist "$APP/Info.plist"
+
+# 编译前核查：生命周期/入口/图标/资源/最低系统，不过不编译
+python3 scripts/preflight.py
+
+command -v xcodegen >/dev/null || { echo "缺 xcodegen，先 brew install xcodegen"; exit 1; }
+xcodegen generate
+
+rm -rf build NasdaqDCA-unsigned.ipa
+xcodebuild \
+  -project NasdaqDCA.xcodeproj \
+  -scheme NasdaqDCA \
+  -configuration Release \
+  -sdk iphoneos \
+  -derivedDataPath build \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  build
+
+APP="build/Build/Products/Release-iphoneos/NasdaqDCA.app"
+test -d "$APP"
+
+# 打包前核查 bundle 内容，缺件直接失败，不交黑屏包
+for f in NasdaqDCA Info.plist Assets.car web/index.html web/limits.json; do
+  test -e "$APP/$f" || { echo "bundle 缺 $f"; exit 1; }
+done
+/usr/libexec/PlistBuddy -c "Print :UIApplicationSceneManifest" "$APP/Info.plist" >/dev/null
+/usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$APP/Info.plist"
+file "$APP/NasdaqDCA"
+
 if [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" "$APP/Info.plist"
 fi
 
-SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-xcrun -sdk iphoneos swiftc \
-  -parse-as-library \
-  -target arm64-apple-ios16.0 \
-  -sdk "$SDK" \
-  -O \
-  -o "$APP/NasdaqDCA" \
-  Sources/*.swift
-
-xcrun actool Assets.xcassets \
-  --compile "$APP" \
-  --platform iphoneos \
-  --minimum-deployment-target 16.0 \
-  --app-icon AppIcon \
-  --target-device iphone \
-  --target-device ipad \
-  --output-partial-info-plist build/actool-partial.plist > /dev/null
-
 # ad-hoc 签名（无证书），自签工具重签即可
 codesign --force --sign - --timestamp=none "$APP" || true
 
+mkdir -p build/Payload
+cp -R "$APP" build/Payload/
 (cd build && zip -qry ../NasdaqDCA-unsigned.ipa Payload)
+unzip -l NasdaqDCA-unsigned.ipa
 ls -la NasdaqDCA-unsigned.ipa
