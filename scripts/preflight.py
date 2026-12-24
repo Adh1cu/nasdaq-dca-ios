@@ -66,8 +66,16 @@ check(any(i.get("filename") == "icon-1024.png" for i in contents["images"]),
 index = ROOT / "web/index.html"
 limits = ROOT / "web/limits.json"
 check(index.exists() and index.stat().st_size > 10000, "web/index.html 存在且非空壳")
-check("纳指" in index.read_text(encoding="utf-8", errors="ignore"),
-      "web/index.html 是纳指管家页面")
+html = index.read_text(encoding="utf-8", errors="ignore")
+check("<title>纳指定投管家" in html, "web/index.html 标题是纳指定投管家")
+# v3 空白根因：线上 Hexo 包裹页覆盖进包，grep「纳指」拦不住
+check("article-container" not in html and "Adh1cu 的博客" not in html,
+      "web/index.html 不是 Hexo 包裹页")
+build_sh = (ROOT / "build.sh").read_text(encoding="utf-8")
+check("live-index" not in build_sh, "build.sh 不同步线上 index.html")
+check(ats.get("NSExceptionDomains", {}).get("127.0.0.1", {})
+      .get("NSExceptionAllowsInsecureHTTPLoads") is True,
+      "ATS 127.0.0.1 例外域放行")
 check(limits.exists() and '"funds"' in limits.read_text(encoding="utf-8"),
       "web/limits.json 含 funds")
 
