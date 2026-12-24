@@ -60,8 +60,19 @@ final class LocalServer {
     }
 
     private func bundled(_ name: String) -> Data? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "web") else { return nil }
-        return try? Data(contentsOf: url)
+        // 直接拼 bundle 路径，不依赖 url(forResource:withExtension:) 对
+        // 「全文件名+nil 扩展名」的模糊语义；找不到再走标准拆分查找。
+        if let base = Bundle.main.resourceURL {
+            let url = base.appendingPathComponent("web").appendingPathComponent(name)
+            if let data = try? Data(contentsOf: url) { return data }
+        }
+        let ns = name as NSString
+        if let url = Bundle.main.url(forResource: ns.deletingPathExtension,
+                                     withExtension: ns.pathExtension,
+                                     subdirectory: "web") {
+            return try? Data(contentsOf: url)
+        }
+        return nil
     }
 
     private func respond(_ conn: NWConnection, path: String) {
@@ -70,7 +81,7 @@ final class LocalServer {
             if let body = bundled("index.html") {
                 send(conn, status: "200 OK", type: "text/html; charset=utf-8", body: body)
             } else {
-                send(conn, status: "404 Not Found", type: "text/plain", body: Data())
+                send(conn, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("本地服务没找到资源：\(path)".utf8))
             }
         case "/limits.json":
             fetchRemoteLimits { [weak self] remote in
@@ -80,11 +91,11 @@ final class LocalServer {
                 } else if let body = self.bundled("limits.json") {
                     self.send(conn, status: "200 OK", type: "application/json; charset=utf-8", body: body)
                 } else {
-                    self.send(conn, status: "404 Not Found", type: "text/plain", body: Data())
+                    self.send(conn, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("本地服务没找到资源：\(path)".utf8))
                 }
             }
         default:
-            send(conn, status: "404 Not Found", type: "text/plain", body: Data())
+            send(conn, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("本地服务没找到资源：\(path)".utf8))
         }
     }
 
@@ -112,9 +123,11 @@ final class LocalServer {
         head += "Connection: close\r\n\r\n"
         var payload = Data(head.utf8)
         payload.append(body)
-        conn.send(content: payload, completion: .contentProcessed { _ in
-            conn.cancel()
-        })
+        // finalMessage + isComplete：数据发完才 FIN。直接 cancel 可能
+        // 截断 100KB+ 的 index.html，WKWebView 拿到半截页面判空白。
+        conn.send(content: payload, contentContext: .finalMessage,
+                  isComplete: true,
+                  completion: .contentProcessed { _ in conn.cancel() })
     }
 }
 
@@ -124,6 +137,8 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
     private var pageReady = false
     private var watchdog: DispatchWorkItem?
     private var downloadDest: URL?
+    private var lastStatus = 0
+    private var probeTries = 0
     private let statusLabel = UILabel()
 
     override func viewDidLoad() {
@@ -213,6 +228,7 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        lastStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode ?? 0
         decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
     }
 
@@ -229,20 +245,32 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         retries = 0
-        // didFinish 只说明请求完成，页面可能仍是空白（资源 404/JS 挂了）。
-        // 探一下正文有没有内容，没有就露错误文字，不静默白屏。
+        probeTries = 0
+        probePage()
+    }
+
+    // didFinish 只说明请求完成。JS 异步渲染时单次探 innerText 会误报，
+    // 延迟复查几次；真空白时把 HTTP 状态和页面标题写进提示，便于定位。
+    private func probePage() {
         webView.evaluateJavaScript(
-            "document.body ? document.body.innerText.trim().length : 0"
+            "[document.title, document.body ? document.body.innerText.trim().length : 0]"
         ) { [weak self] result, _ in
             guard let self = self else { return }
-            let len = (result as? NSNumber)?.intValue ?? 0
+            let arr = result as? [Any]
+            let title = arr?.first as? String ?? ""
+            let len = (arr?.last as? NSNumber)?.intValue ?? 0
             if len > 0 {
                 self.pageReady = true
                 self.watchdog?.cancel()
                 self.statusLabel.isHidden = true
+            } else if self.probeTries < 6 {
+                self.probeTries += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.probePage()
+                }
             } else {
                 self.statusLabel.isHidden = false
-                self.statusLabel.text = "页面是空白的（网页资源没加载对）\n点这里重试"
+                self.statusLabel.text = "页面是空白的（HTTP \(self.lastStatus)，标题「\(title)」）\n点这里重试"
                 self.view.bringSubviewToFront(self.statusLabel)
             }
         }
